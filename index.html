@@ -259,7 +259,11 @@
       auto: true,
       status: "idle", /* idle|loading|synced|readonly|dirty|pushing|conflict|error|paused */
       lastSyncAt: null,
-      baseHash: null,
+      baseHash: null, /* 本機帳本上次與試算表一致時的 canonical hash（判斷 dirty） */
+      remoteHash: null, /* 上次讀到的試算表內容 hash（判斷遠端有沒有變）；
+                           兩者分開，因為試算表原始列順序/格式跟本機 canonical
+                           可能不同，混用會永遠誤判「有修改未回寫」 */
+      staleHash: null, staleUntil: 0, /* 剛寫入成功但讀回快取舊內容時，先忽略該舊 hash */
       dirty: false,
       conflict: false,
       pulling: false,
@@ -548,11 +552,21 @@
       const entry = sheetStack[sheetStack.length - 1];
       if (!entry) return openSheet(title, bodyHtml, onMount);
       const scroll = entry.body.scrollTop;
+      /* 重繪不能把使用者展開的 <details> 收回去：收合後內容變短、
+         捲動位置對不上，畫面看起來就像空白，結果訊息也找不到 */
+      const openStates = $$("details", entry.body).map((d) => d.open);
       $(".sheet-head h2", entry.backdrop).textContent = title;
       entry.body.innerHTML = bodyHtml;
+      $$("details", entry.body).forEach((d, i) => { if (openStates[i]) d.open = true; });
       entry.body.scrollTop = scroll;
       if (onMount) onMount(entry);
       return entry;
+    }
+    /* 設定頁操作結果捲到看得見的位置，不要讓使用者以為沒反應 */
+    function scrollSheetStatusIntoView() {
+      const body = topBody();
+      const el = body && $("[data-sheet-status]", body);
+      if (el) el.scrollIntoView({ block: "center" });
     }
     window.addEventListener("beforeunload", (ev) => {
       /* 試算表同步帳本已同步就不擋；未同步修改與本機帳本才提醒。 */
@@ -786,9 +800,14 @@
         let rows = (raw[title] || []).map((row) =>
           Array.from({ length: tab.width }, (_, i) => String(row[i] == null ? "" : row[i]).trim()));
         while (rows.length && rows[rows.length - 1].every((c) => c === "")) rows.pop();
-        if (rows.length && rows[0][0] === tab.header[0]) rows[0] = [...tab.header];
+        /* 標題列判斷不能只看第一格：試算表標題列可能有空格
+           （例如「支出」A1 是空的），只看第一格會把整列標題
+           誤認成一筆資料，之後永遠誤判有未同步修改。
+           改看有幾格跟標題同位置同字，兩格以上就是標題列。 */
+        const isHeaderRow = (row) => row.filter((c, i) => c !== "" && c === tab.header[i]).length >= 2;
+        if (rows.length && (rows[0][0] === tab.header[0] || isHeaderRow(rows[0]))) rows[0] = [...tab.header];
         else rows.unshift([...tab.header]);
-        const data = rows.slice(1).filter((row) => row.some((c) => c !== ""));
+        const data = rows.slice(1).filter((row) => row.some((c) => c !== "") && !isHeaderRow(row));
         for (const row of data) {
           if (title === "成員") {
             row[1] = numStr(row[1], "1"); row[2] = numStr(row[2], "0");
@@ -928,6 +947,8 @@
         push: { "成員": core["成員"], "支出": core["支出"], "分攤": pushShares, "已給": core["已給"], "總覽": overview, "分攤總覽": matrix }
       };
     }
+
+    const canonicalHash = (l) => tabsHash(canonicalTabs(l).core);
 
     /* 試算表列 -> 帳本（保留本機的頭像、附件、身分選擇） */
     function applyTabsToLedger(l, tabs, initial) {
@@ -1113,8 +1134,8 @@
           '<p class="small dim" style="margin-top:.6rem">貼上主辦人給的「一鍵設定碼」，或你的試算表連結，按一次就連接完成。設定會記在這個瀏覽器，下次打開自動連接，不用再設定。還沒有試算表，也可以先加入成員在本機記帳。</p>' +
           '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input-main">一鍵設定碼或試算表連結</label>' +
           '<input class="input" id="sheet-link-input-main" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上設定碼，或 Google 試算表連結" autocomplete="off" aria-label="一鍵設定碼或 Google 試算表連結" /></div>' +
-          '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-connect">' +
-          (sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "一鍵連接") + "</button>";
+          '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-connect" ' + (sheetUi.connecting ? "disabled" : "") + ">" +
+          (sheetUi.connecting ? "連接中，請稍等…" : sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "一鍵連接") + "</button>";
         if (sheetUi.showEmptyStart) {
           card += '<button type="button" class="btn-ghost" style="width:100%;min-height:48px;margin-top:.5rem" data-action="sheet-connect" data-empty="1">這是新試算表，從空白帳本開始</button>';
         }
@@ -1177,14 +1198,19 @@
         const tabs = await fetchSheetTabs();
         const hash = tabsHash(tabs);
         SHEET_SYNC.lastSyncAt = Date.now();
-        if (hash === SHEET_SYNC.baseHash) {
-          /* 寫入失敗的錯誤訊息不要被例行讀取洗掉 */
+        /* 剛寫入成功、讀回的還是快取舊內容：先忽略，不要把舊資料蓋回來 */
+        if (hash === SHEET_SYNC.staleHash && Date.now() < SHEET_SYNC.staleUntil && !opts.forceApply) {
+          setSyncStatus(SHEET_SYNC.dirty ? "dirty" : SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
+          return;
+        }
+        if (hash === SHEET_SYNC.remoteHash) {
+          /* 試算表沒變；寫入失敗的錯誤訊息不要被例行讀取洗掉 */
           if (!(SHEET_SYNC.status === "error" && SHEET_SYNC.dirty && SHEET_SYNC.failedHash)) {
             setSyncStatus(SHEET_SYNC.dirty ? "dirty" : SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
           }
           return;
         }
-        if (SHEET_SYNC.dirty && SHEET_SYNC.baseHash && !opts.forceApply) {
+        if (SHEET_SYNC.dirty && SHEET_SYNC.remoteHash && !opts.forceApply) {
           SHEET_SYNC.remoteTabs = tabs;
           SHEET_SYNC.conflict = true;
           setSyncStatus("conflict", "");
@@ -1193,7 +1219,11 @@
         }
         const wasApplied = SHEET_SYNC.appliedOnce;
         applyTabsToLedger(l, tabs, !wasApplied);
-        SHEET_SYNC.baseHash = hash;
+        SHEET_SYNC.remoteHash = hash;
+        SHEET_SYNC.staleHash = null;
+        /* dirty 以本機 canonical 為準：套用遠端後本機產生的格式
+           可能跟試算表原始列不同，不能拿遠端 hash 當 dirty 基準 */
+        SHEET_SYNC.baseHash = canonicalHash(l);
         SHEET_SYNC.dirty = false;
         SHEET_SYNC.conflict = false;
         SHEET_SYNC.remoteTabs = null;
@@ -1227,6 +1257,7 @@
       }
       /* 同一份內容剛寫入失敗過就不要自動重試，按「立即同步」才再試 */
       if (!opts.force && SHEET_SYNC.failedHash === pushedHash) return;
+      const prevRemoteHash = SHEET_SYNC.remoteHash;
       SHEET_SYNC.pushing = true;
       setSyncStatus("pushing", "");
       try {
@@ -1261,17 +1292,32 @@
           try { tabs = await fetchSheetTabs(); hash = tabsHash(tabs); readError = null; }
           catch (e) { readError = e; }
           if (hash === pushedHash) break;
-          if (hash !== null && hash !== SHEET_SYNC.baseHash && !serverOk) break;
+          if (hash !== null && hash !== prevRemoteHash && !serverOk) break;
         }
         SHEET_SYNC.lastSyncAt = Date.now();
         if (serverOk || hash === pushedHash) {
           SHEET_SYNC.baseHash = pushedHash;
           SHEET_SYNC.failedHash = null;
+          if (hash === pushedHash) { SHEET_SYNC.remoteHash = hash; SHEET_SYNC.staleHash = null; }
+          else if (hash === null || hash === prevRemoteHash) {
+            /* 伺服器已確認寫入，讀回的還是舊快取：記下舊 hash 先忽略 */
+            SHEET_SYNC.remoteHash = pushedHash;
+            SHEET_SYNC.staleHash = prevRemoteHash;
+            SHEET_SYNC.staleUntil = Date.now() + 60000;
+          } else {
+            /* 寫入後讀到第三種內容：有人同時改了試算表，交給使用者選 */
+            SHEET_SYNC.remoteTabs = tabs;
+            SHEET_SYNC.conflict = true;
+            SHEET_SYNC.dirty = false;
+            setSyncStatus("conflict", "");
+            render();
+            return;
+          }
           SHEET_SYNC.dirty = tabsHash(canonicalTabs(l).core) !== pushedHash;
           setSyncStatus(SHEET_SYNC.dirty ? "dirty" : "synced", "");
           if (SHEET_SYNC.dirty) schedulePush();
           else notice("已同步到 Google 試算表");
-        } else if (tabs && hash !== SHEET_SYNC.baseHash) {
+        } else if (tabs && hash !== prevRemoteHash) {
           SHEET_SYNC.remoteTabs = tabs;
           SHEET_SYNC.conflict = true;
           setSyncStatus("conflict", "");
@@ -1577,7 +1623,7 @@
 
     /* ============ settings ============ */
     let settingsDraft = null;
-    const sheetUi = { sheetLink: "", bridgeUrl: "", bridgePassword: "", status: "", error: "", confirmConnect: false, showEmptyStart: false };
+    const sheetUi = { sheetLink: "", bridgeUrl: "", bridgePassword: "", status: "", error: "", confirmConnect: false, showEmptyStart: false, advancedOpen: false, connecting: false };
     function openSettings() {
       const s = ledger().settings;
       settingsDraft = { splitMode: s.splitMode, adultWeight: String(s.adultWeight), childWeight: String(s.childWeight), lastChildWeight: s.childWeight > 0 ? String(s.childWeight) : "0.5", error: "" };
@@ -1585,6 +1631,9 @@
       sheetUi.bridgeUrl = SHEET_SYNC.webAppUrl;
       sheetUi.bridgePassword = SHEET_SYNC.token;
       sheetUi.status = ""; sheetUi.error = ""; sheetUi.confirmConnect = false; sheetUi.showEmptyStart = false;
+      sheetUi.connecting = false;
+      /* 寫入還沒啟用時直接展開進階區，貼設定碼的欄位一打開就看得到 */
+      sheetUi.advancedOpen = !SHEET_SYNC.webAppUrl;
       openSheet("設定", settingsHtml());
     }
     function sheetSettingsHtml() {
@@ -1599,13 +1648,16 @@
           : s.webAppUrl ? "已啟用雙向同步" + (s.lastSyncAt ? " · 最後同步 " + syncTimeText() : "")
           : !sheetLedger() ? "尚未連接試算表，輸入連結後就能在網頁版編輯"
           : "唯讀同步中" + (s.lastSyncAt ? " · 最後讀取 " + syncTimeText() : "") + "，網頁上的修改還不會回寫") + "</p>";
-      html += '<details style="margin-top:1rem"><summary style="cursor:pointer;font-weight:700;min-height:44px;display:flex;align-items:center">進階：更換連接設定（平常不用）</summary>' +
+      html += '<details style="margin-top:1rem"' + (sheetUi.advancedOpen ? " open" : "") + '><summary style="cursor:pointer;font-weight:700;min-height:44px;display:flex;align-items:center">進階：更換連接設定（平常不用）</summary>' +
         '<p class="small dim" style="margin-top:.35rem">只在換試算表或重新部署 Apps Script 時才需要。在這裡改的設定只在這次開啟有效，重新整理會回到內建的這本帳；要長期換掉，請更新網頁檔案裡的內建設定。</p>';
       html += '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input">一鍵設定碼或試算表連結</label>' +
         '<input class="input" id="sheet-link-input" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上設定碼，或 Google 試算表連結" autocomplete="off" aria-label="一鍵設定碼或你的 Google 試算表連結" /></div>' +
         '<p class="small dim" style="margin-top:.4rem">用設定碼連接會同時啟用寫入，不用部署、不用填密碼。只有試算表連結也可以連接（唯讀），共用設定先開啟「知道連結的人可檢視」。</p>' +
-        '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-connect">' +
-        (sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "一鍵連接") + "</button>";
+        '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-connect" ' + (sheetUi.connecting ? "disabled" : "") + ">" +
+        (sheetUi.connecting ? "連接中，請稍等…" : sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "一鍵連接") + "</button>";
+      /* 結果就顯示在按鈕正下方，不要藏在進階區外面讓人找不到 */
+      if (sheetUi.error) html += '<p class="error" role="alert" data-sheet-status>' + esc(sheetUi.error) + "</p>";
+      else if (sheetUi.status) html += '<p class="status-ok" role="status" data-sheet-status>' + esc(sheetUi.status) + "</p>";
       if (sheetUi.showEmptyStart) {
         html += '<button type="button" class="btn-ghost" style="width:100%;min-height:48px;margin-top:.5rem;background:var(--surface)" data-action="sheet-connect" data-empty="1">這是新試算表，從空白帳本開始</button>' +
           '<p class="small dim" style="margin-top:.4rem">空白開始後，先加入成員、記支出，再完成下方寫入部署，按「立即同步」就會在試算表建立成員／支出／分攤／已給分頁。</p>';
@@ -1644,8 +1696,6 @@
           '<p class="small dim" style="margin-top:.6rem">部署只要做這一次。啟用後設定會記在這個瀏覽器，之後換瀏覽器或給朋友，複製上方的一鍵設定碼貼上就好，不用再部署、不用再填網址和密碼。</p>';
       }
       html += "</details>";
-      if (sheetUi.error) html += '<p class="error" role="alert">' + esc(sheetUi.error) + "</p>";
-      if (sheetUi.status && !sheetUi.error) html += '<p class="status-ok" role="status">' + esc(sheetUi.status) + "</p>";
       html += "</div>";
       return html;
     }
@@ -2910,7 +2960,10 @@
         case "sheet-connect": {
           const inSettings = sheetStack.length > 0 &&
             $(".sheet-head h2", sheetStack[sheetStack.length - 1].backdrop).textContent === "設定";
-          const refreshSheetUi = () => { if (inSettings) rerenderSheet("設定", settingsHtml()); else render(); };
+          const refreshSheetUi = () => {
+            if (inSettings) { rerenderSheet("設定", settingsHtml()); scrollSheetStatusIntoView(); }
+            else render();
+          };
           const input = $("#sheet-link-input", topBody()) || $("#sheet-link-input-main");
           const raw = input ? input.value.trim() : "";
           sheetUi.sheetLink = raw;
@@ -2918,6 +2971,57 @@
           const setup = decodeSetupCode(raw);
           const parsedLink = parseSheetLink(setup ? setup.sheetLink : raw);
           if (!parsedLink) { sheetUi.error = "貼上完整的一鍵設定碼，或完整的試算表連結（從瀏覽器網址列複製整段）"; sheetUi.status = ""; refreshSheetUi(); break; }
+          /* 已經連著同一張試算表（內建帳本就是這樣）又貼設定碼：
+             這正是朋友啟用寫入的路徑。不要因為「有未同步修改」擋下，
+             也不要重讀試算表覆蓋本機資料，只測試並啟用寫入，
+             之後把未同步的修改寫回去。 */
+          const sameSheet = !!sheetLedger() && parsedLink.id === SHEET_SYNC.spreadsheetId;
+          if (sameSheet) {
+            if (setup && setup.webAppUrl && setup.token) {
+              sheetUi.connecting = true;
+              sheetUi.error = ""; sheetUi.status = "正在測試寫入連線…";
+              refreshSheetUi();
+              try {
+                const data = await jsonp(setup.webAppUrl + "?callback=__CALLBACK__&token=" + encodeURIComponent(setup.token), 20000);
+                if (!data || !data.ok) throw new Error("token mismatch");
+                if (data.spreadsheetId && data.spreadsheetId !== SHEET_SYNC.spreadsheetId) throw new Error("other sheet");
+                SHEET_SYNC.webAppUrl = setup.webAppUrl;
+                SHEET_SYNC.token = setup.token;
+                SHEET_SYNC.auto = setup.auto;
+                SHEET_SYNC.failedHash = null;
+                sheetUi.bridgeUrl = setup.webAppUrl;
+                sheetUi.bridgePassword = setup.token;
+                sheetUi.connecting = false;
+                sheetUi.sheetLink = sheetUrl();
+                sheetUi.confirmConnect = false; sheetUi.showEmptyStart = false;
+                sheetUi.error = "";
+                sheetUi.status = "寫入已啟用，修改會自動寫回試算表。這個瀏覽器已記住設定，下次打開自動連接";
+                saveSheetConfig();
+                setSyncStatus(SHEET_SYNC.conflict ? "conflict" : SHEET_SYNC.dirty ? "dirty" : "synced", "");
+                render();
+                if (inSettings) closeSheet();
+                notice("寫入已啟用，修改會自動寫回試算表");
+                if (SHEET_SYNC.dirty && !SHEET_SYNC.conflict) schedulePush(true);
+              } catch (e) {
+                sheetUi.connecting = false;
+                sheetUi.error = "設定碼的寫入測試沒通過：請確認設定碼完整複製、是最新的那一組，再按一次「一鍵連接」";
+                sheetUi.status = "";
+                refreshSheetUi();
+              }
+            } else if (setup) {
+              sheetUi.error = "這組設定碼沒有寫入資訊（可能複製不完整），請跟主辦人拿最新的一鍵設定碼再貼一次";
+              sheetUi.status = "";
+              refreshSheetUi();
+            } else {
+              sheetUi.error = "";
+              sheetUi.status = SHEET_SYNC.webAppUrl
+                ? "已經連接這張試算表，寫入也已啟用"
+                : "已經連接這張試算表（唯讀）；要啟用寫入，請貼主辦人給的一鍵設定碼";
+              refreshSheetUi();
+              pullSheet({ manual: true });
+            }
+            break;
+          }
           if (SHEET_SYNC.dirty || SHEET_SYNC.conflict) {
             sheetUi.error = "目前有尚未同步的修改，先處理完再換試算表"; sheetUi.status = "";
             refreshSheetUi(); break;
@@ -2930,29 +3034,33 @@
             sheetUi.status = ""; refreshSheetUi(); break;
           }
           const allowEmpty = btn.dataset.empty === "1";
-          const oldId = SHEET_SYNC.spreadsheetId, oldBase = SHEET_SYNC.baseUrl, oldGid = SHEET_SYNC.overviewGid, oldHash = SHEET_SYNC.baseHash;
-          const changedSheet = parsedLink.id !== oldId;
+          const oldId = SHEET_SYNC.spreadsheetId, oldBase = SHEET_SYNC.baseUrl, oldGid = SHEET_SYNC.overviewGid;
+          const oldHash = SHEET_SYNC.baseHash, oldRemoteHash = SHEET_SYNC.remoteHash;
           SHEET_SYNC.spreadsheetId = parsedLink.id;
           SHEET_SYNC.baseUrl = parsedLink.base;
           SHEET_SYNC.overviewGid = 0;
+          sheetUi.connecting = true;
+          sheetUi.error = ""; sheetUi.status = "連接中…";
+          refreshSheetUi();
           try {
             const { tabs, missing } = await fetchSheetTabsRaw();
             if (missing === 4 && !allowEmpty) {
               SHEET_SYNC.spreadsheetId = oldId; SHEET_SYNC.baseUrl = oldBase; SHEET_SYNC.overviewGid = oldGid;
+              sheetUi.connecting = false;
               sheetUi.showEmptyStart = true;
               sheetUi.error = "這張試算表還沒有成員／支出／分攤／已給分頁；如果是新表，可以從空白帳本開始";
               sheetUi.status = ""; refreshSheetUi(); break;
             }
             applyTabsToLedger(target, tabs, false);
             state.currentId = target.id;
-            SHEET_SYNC.baseHash = tabsHash(tabs);
+            SHEET_SYNC.remoteHash = tabsHash(tabs);
+            SHEET_SYNC.baseHash = canonicalHash(target);
+            SHEET_SYNC.staleHash = null;
             SHEET_SYNC.dirty = false; SHEET_SYNC.conflict = false; SHEET_SYNC.remoteTabs = null;
             SHEET_SYNC.appliedOnce = true; SHEET_SYNC.lastSyncAt = Date.now();
-            if (changedSheet) {
-              /* 寫入橋樑是綁舊試算表的程式碼，換表後要重新部署 */
-              SHEET_SYNC.webAppUrl = ""; SHEET_SYNC.token = "";
-              sheetUi.bridgeUrl = ""; sheetUi.bridgePassword = "";
-            }
+            /* 寫入橋樑是綁舊試算表的程式碼，換表後要重新部署（設定碼會再帶入） */
+            SHEET_SYNC.webAppUrl = ""; SHEET_SYNC.token = "";
+            sheetUi.bridgeUrl = ""; sheetUi.bridgePassword = "";
             /* 設定碼帶了寫入網址與密碼：測試通過就直接啟用寫入 */
             let setupWriteNote = "";
             if (setup && setup.webAppUrl && setup.token) {
@@ -2969,10 +3077,13 @@
               } catch (e) {
                 setupWriteNote = "；設定碼裡的寫入測試沒通過，先唯讀連接，請主辦人確認設定碼是最新的";
               }
+            } else if (setup) {
+              setupWriteNote = "；這組設定碼沒有寫入資訊，先唯讀連接";
             }
             if (setup) SHEET_SYNC.auto = setup.auto;
             saveSheetConfig();
             setSyncStatus(SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
+            sheetUi.connecting = false;
             sheetUi.sheetLink = sheetUrl();
             sheetUi.confirmConnect = false; sheetUi.showEmptyStart = false;
             sheetUi.error = "";
@@ -2980,10 +3091,14 @@
               ? "已連接新試算表，從空白帳本開始：先加入成員，再到設定完成寫入部署"
               : "已連接試算表，可以在網頁版編輯" + setupWriteNote + "。這個瀏覽器已記住設定，下次打開自動連接" +
                 (!SHEET_SYNC.webAppUrl && !setupWriteNote ? "；修改要寫回試算表，再到設定完成一次性部署，或改用主辦人的一鍵設定碼" : "");
-            render(); if (inSettings) rerenderSheet("設定", settingsHtml());
+            render();
+            if (inSettings && SHEET_SYNC.webAppUrl) closeSheet();
+            else if (inSettings) { rerenderSheet("設定", settingsHtml()); scrollSheetStatusIntoView(); }
             notice("已連接試算表" + (SHEET_SYNC.webAppUrl ? "，寫入已啟用" : ""));
           } catch (e) {
-            SHEET_SYNC.spreadsheetId = oldId; SHEET_SYNC.baseUrl = oldBase; SHEET_SYNC.overviewGid = oldGid; SHEET_SYNC.baseHash = oldHash;
+            SHEET_SYNC.spreadsheetId = oldId; SHEET_SYNC.baseUrl = oldBase; SHEET_SYNC.overviewGid = oldGid;
+            SHEET_SYNC.baseHash = oldHash; SHEET_SYNC.remoteHash = oldRemoteHash;
+            sheetUi.connecting = false;
             sheetUi.error = "連不上這張試算表：" + (e.message || "請確認連結與共用設定（知道連結的人可檢視）");
             sheetUi.status = ""; refreshSheetUi();
           }
@@ -2993,7 +3108,8 @@
           const target = sheetLedger();
           if (target) target.sheetBound = false;
           SHEET_SYNC.spreadsheetId = ""; SHEET_SYNC.baseUrl = "";
-          SHEET_SYNC.baseHash = null; SHEET_SYNC.dirty = false; SHEET_SYNC.conflict = false;
+          SHEET_SYNC.baseHash = null; SHEET_SYNC.remoteHash = null; SHEET_SYNC.staleHash = null;
+          SHEET_SYNC.dirty = false; SHEET_SYNC.conflict = false;
           SHEET_SYNC.remoteTabs = null; SHEET_SYNC.webAppUrl = ""; SHEET_SYNC.token = "";
           sheetUi.sheetLink = ""; sheetUi.bridgeUrl = ""; sheetUi.bridgePassword = "";
           saveSheetConfig();
@@ -3074,7 +3190,9 @@
           const target = sheetLedger();
           if (target && SHEET_SYNC.remoteTabs) {
             applyTabsToLedger(target, SHEET_SYNC.remoteTabs, false);
-            SHEET_SYNC.baseHash = tabsHash(SHEET_SYNC.remoteTabs);
+            SHEET_SYNC.remoteHash = tabsHash(SHEET_SYNC.remoteTabs);
+            SHEET_SYNC.baseHash = canonicalHash(target);
+            SHEET_SYNC.staleHash = null;
             SHEET_SYNC.dirty = false; SHEET_SYNC.conflict = false; SHEET_SYNC.remoteTabs = null;
             SHEET_SYNC.lastSyncAt = Date.now();
             setSyncStatus(SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
@@ -3084,7 +3202,8 @@
         }
         case "sheet-conflict-local": {
           if (!SHEET_SYNC.webAppUrl) { openSettings(); notice("先設定寫入，才能把網頁版寫回試算表"); break; }
-          if (SHEET_SYNC.remoteTabs) SHEET_SYNC.baseHash = tabsHash(SHEET_SYNC.remoteTabs);
+          /* 清掉基準，強制把本機版寫回去覆蓋試算表 */
+          SHEET_SYNC.baseHash = null;
           SHEET_SYNC.conflict = false; SHEET_SYNC.remoteTabs = null; SHEET_SYNC.dirty = true;
           SHEET_SYNC.failedHash = null;
           setSyncStatus("dirty", "");
