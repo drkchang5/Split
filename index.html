@@ -242,7 +242,10 @@
     /* 使用者自己輸入 Google 試算表連結後才連接（成員/支出/
        分攤/已給分頁），網頁版每 8 秒自動讀回；寫回試算表
        需在設定裡貼上 Apps Script 網頁應用程式網址
-       （一次性部署，程式碼已附在設定裡）。不預設任何試算表。 */
+       （一次性部署，程式碼已附在設定裡）。不預設任何試算表。
+       連接設定（試算表連結／寫入網址／同步密碼）會記在這個
+       瀏覽器，下次打開自動連接；換瀏覽器或給朋友時，複製
+       設定裡的「一鍵設定碼」貼上即可，不用重新部署。 */
     const SHEET_SYNC = {
       spreadsheetId: "",
       baseUrl: "", /* 由使用者貼上的試算表連結推導，頁面本身不內建任何外部儲存端點 */
@@ -264,6 +267,81 @@
       appliedOnce: false
     };
     const sheetUrl = () => SHEET_SYNC.baseUrl ? SHEET_SYNC.baseUrl + "/edit" : "";
+    /* 從使用者貼上的連結本身解析試算表位置，頁面不預設任何試算表 */
+    function parseSheetLink(raw) {
+      try {
+        const u = new URL(String(raw || "").trim());
+        const parts = u.pathname.split("/").filter(Boolean);
+        const dIdx = parts.indexOf("d");
+        const idPart = dIdx >= 0 ? parts[dIdx + 1] : "";
+        if (u.protocol === "https:" && u.hostname === "docs.google.com" && /^[\w-]{20,}$/.test(idPart || "")) {
+          return { id: idPart, base: u.origin + "/" + parts.slice(0, dIdx + 2).join("/") };
+        }
+      } catch (e) { /* 不是完整連結 */ }
+      return null;
+    }
+    const EXEC_URL_RE = /^https:\/\/script\.google\.com\/macros\/s\/[-\w]+\/exec$/;
+    /* 一鍵設定碼：試算表連結＋寫入網址＋同步密碼包成一串，
+       換瀏覽器或給朋友時貼一次就同時完成讀取與寫入設定。
+       內含同步密碼，只給信任的人。 */
+    function encodeSetupCode() {
+      const json = JSON.stringify({ v: 1, s: sheetUrl(), w: SHEET_SYNC.webAppUrl, t: SHEET_SYNC.token, a: SHEET_SYNC.auto ? 1 : 0 });
+      const bytes = new TextEncoder().encode(json);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return "FZ1." + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function decodeSetupCode(text) {
+      const s = String(text || "").trim();
+      if (!s.startsWith("FZ1.")) return null;
+      try {
+        const b64 = s.slice(4).replace(/-/g, "+").replace(/_/g, "/");
+        const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
+        const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+        const data = JSON.parse(new TextDecoder().decode(bytes));
+        if (!data || !parseSheetLink(data.s)) return null;
+        return {
+          sheetLink: String(data.s),
+          webAppUrl: EXEC_URL_RE.test(data.w || "") ? data.w : "",
+          token: typeof data.t === "string" ? data.t : "",
+          auto: data.a !== 0
+        };
+      } catch (e) { return null; }
+    }
+    /* 連接設定記在這個瀏覽器，下次打開自動連接，不用再設定 */
+    const SHEET_CONFIG_KEY = "fen-zhang-wang-ye-ban:sheet-config:v1";
+    function saveSheetConfig() {
+      try {
+        if (!SHEET_SYNC.spreadsheetId) { localStorage.removeItem(SHEET_CONFIG_KEY); return; }
+        localStorage.setItem(SHEET_CONFIG_KEY, JSON.stringify({
+          s: sheetUrl(), w: SHEET_SYNC.webAppUrl, t: SHEET_SYNC.token, a: SHEET_SYNC.auto ? 1 : 0
+        }));
+      } catch (e) { /* 無痕模式等存不了時就維持本次分頁有效 */ }
+    }
+    function applySheetConfig(cfg) {
+      const parsed = parseSheetLink(cfg.sheetLink);
+      if (!parsed) return false;
+      SHEET_SYNC.spreadsheetId = parsed.id;
+      SHEET_SYNC.baseUrl = parsed.base;
+      SHEET_SYNC.overviewGid = 0;
+      SHEET_SYNC.webAppUrl = cfg.webAppUrl || "";
+      SHEET_SYNC.token = cfg.token || "";
+      SHEET_SYNC.auto = cfg.auto !== false;
+      return true;
+    }
+    function loadSheetConfig() {
+      try {
+        const raw = localStorage.getItem(SHEET_CONFIG_KEY);
+        if (!raw) return false;
+        const data = JSON.parse(raw);
+        return applySheetConfig({
+          sheetLink: data.s,
+          webAppUrl: EXEC_URL_RE.test(data.w || "") ? data.w : "",
+          token: typeof data.t === "string" ? data.t : "",
+          auto: data.a !== 0
+        });
+      } catch (e) { return false; }
+    }
     /* ============ state (sheet ledger lives in Google 試算表;
        other ledgers / attachments / avatars stay in this tab) ============ */
     function newLedger(name) {
@@ -1021,17 +1099,17 @@
         /* 分享版不預設連接任何試算表：每個人打開後自己貼連結連接。 */
         let card = '<section id="sync-bar" class="card" style="border-radius:24px;padding:1rem;margin-bottom:1rem">' +
           '<h2 style="display:flex;align-items:center;gap:.6rem;font-size:18px;font-weight:800">' + iconTile("sheet") + "連接 Google 試算表</h2>" +
-          '<p class="small dim" style="margin-top:.6rem">貼上你的試算表連結（或主辦人給你的連結），連接後就能在這裡編輯這本帳，試算表有更新也會自動讀回。還沒有試算表，也可以先加入成員在本機記帳。</p>' +
-          '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input-main">試算表連結</label>' +
-          '<input class="input" id="sheet-link-input-main" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上 Google 試算表連結" autocomplete="off" aria-label="Google 試算表連結" /></div>' +
+          '<p class="small dim" style="margin-top:.6rem">貼上主辦人給的「一鍵設定碼」，或你的試算表連結，按一次就連接完成。設定會記在這個瀏覽器，下次打開自動連接，不用再設定。還沒有試算表，也可以先加入成員在本機記帳。</p>' +
+          '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input-main">一鍵設定碼或試算表連結</label>' +
+          '<input class="input" id="sheet-link-input-main" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上設定碼，或 Google 試算表連結" autocomplete="off" aria-label="一鍵設定碼或 Google 試算表連結" /></div>' +
           '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-connect">' +
-          (sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "連接試算表") + "</button>";
+          (sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "一鍵連接") + "</button>";
         if (sheetUi.showEmptyStart) {
           card += '<button type="button" class="btn-ghost" style="width:100%;min-height:48px;margin-top:.5rem" data-action="sheet-connect" data-empty="1">這是新試算表，從空白帳本開始</button>';
         }
         if (sheetUi.error) card += '<p class="error" role="alert">' + esc(sheetUi.error) + "</p>";
         if (sheetUi.status && !sheetUi.error) card += '<p class="status-ok" role="status">' + esc(sheetUi.status) + "</p>";
-        card += '<p class="small dim" style="margin-top:.6rem">試算表共用設定先開啟「知道連結的人可檢視」。修改要寫回試算表，連接後到設定完成一次性部署，或用主辦人給的寫入網址與密碼。</p></section>';
+        card += '<p class="small dim" style="margin-top:.6rem">用設定碼連接會同時啟用寫入，不用部署、不用填密碼。只有試算表連結也可以連接（唯讀），試算表共用設定先開啟「知道連結的人可檢視」。</p></section>';
         return card;
       }
       if (!l.sheetBound) {
@@ -1503,12 +1581,12 @@
       const s = SHEET_SYNC;
       let html = '<h3 style="display:flex;align-items:center;gap:.6rem;font-size:18px;font-weight:800">' + iconTile("sheet") + "Google 試算表資料庫</h3>";
       html += '<div style="margin-top:.75rem;border-radius:var(--radius);background:var(--bg);padding:1rem">';
-      html += '<p class="small dim">輸入你的 Google 試算表連結，就能在網頁版編輯這本帳；成員、支出、分攤、已給存在試算表裡，朋友直接改試算表，網頁版每 8 秒自動讀回。附件、頭像和其他帳本只存在這個分頁。分享這個頁面給朋友時，把試算表連結一起給他，他打開頁面貼上連結就能連接同一本帳。</p>';
-      html += '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input">你的試算表連結</label>' +
-        '<input class="input" id="sheet-link-input" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上 Google 試算表連結" autocomplete="off" aria-label="你的 Google 試算表連結" /></div>' +
-        '<p class="small dim" style="margin-top:.4rem">試算表共用設定先開啟「知道連結的人可檢視」（要讓朋友也能改，選「可編輯」）。連接後就能在網頁版新增、編輯支出與成員；修改要寫回試算表，再完成下方一次性部署。</p>' +
+      html += '<p class="small dim">貼上「一鍵設定碼」或你的 Google 試算表連結，就能在網頁版編輯這本帳；成員、支出、分攤、已給存在試算表裡，網頁版每 8 秒自動讀回。設定會記在這個瀏覽器，下次打開自動連接。附件、頭像和其他帳本只存在這個分頁。</p>';
+      html += '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input">一鍵設定碼或試算表連結</label>' +
+        '<input class="input" id="sheet-link-input" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上設定碼，或 Google 試算表連結" autocomplete="off" aria-label="一鍵設定碼或你的 Google 試算表連結" /></div>' +
+        '<p class="small dim" style="margin-top:.4rem">用設定碼連接會同時啟用寫入，不用部署、不用填密碼。只有試算表連結也可以連接（唯讀），共用設定先開啟「知道連結的人可檢視」。</p>' +
         '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-connect">' +
-        (sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "連接試算表") + "</button>";
+        (sheetUi.confirmConnect ? "確定連接並覆蓋目前帳本" : "一鍵連接") + "</button>";
       if (sheetUi.showEmptyStart) {
         html += '<button type="button" class="btn-ghost" style="width:100%;min-height:48px;margin-top:.5rem;background:var(--surface)" data-action="sheet-connect" data-empty="1">這是新試算表，從空白帳本開始</button>' +
           '<p class="small dim" style="margin-top:.4rem">空白開始後，先加入成員、記支出，再完成下方寫入部署，按「立即同步」就會在試算表建立成員／支出／分攤／已給分頁。</p>';
@@ -1524,6 +1602,8 @@
         html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-top:.85rem">' +
           '<a class="btn-soft" style="min-height:48px;text-decoration:none" href="' + esc(sheetUrl()) + '" target="_blank" rel="noopener">' + icon("sheet", 16) + "開啟試算表</a>" +
           '<button type="button" class="btn-ghost" style="min-height:48px;background:var(--surface)" data-action="sheet-sync-now">' + icon("refresh", 16) + "立即同步</button></div>";
+        html += '<button type="button" class="btn-soft" style="width:100%;min-height:48px;margin-top:.5rem" data-action="sheet-copy-setup">' + icon("copy", 16) + "複製一鍵設定碼（換瀏覽器／給朋友）</button>" +
+          '<p class="small dim" style="margin-top:.4rem">在其他瀏覽器打開這個頁面，貼上設定碼按「一鍵連接」就好，不用重新部署、不用再填網址和密碼，之後那個瀏覽器也會記住。設定碼內含同步密碼，只給信任的人。</p>';
       }
       html += '<button type="button" class="btn-ghost" style="width:100%;min-height:44px;margin-top:.5rem;background:var(--surface)" data-action="sheet-toggle-auto" aria-pressed="' + s.auto + '">自動同步：' + (s.auto ? "開（每 8 秒）" : "關") + "</button>";
       if (sheetLedger()) {
@@ -1532,7 +1612,7 @@
       /* 寫入橋樑 */
       html += '<h4 class="bold" style="margin-top:1.25rem">寫入試算表</h4>';
       if (s.webAppUrl) {
-        html += '<p class="small dim" style="margin-top:.35rem">已啟用：網頁版的修改會自動寫回試算表，朋友打開試算表或網頁版都看得到。</p>' +
+        html += '<p class="small dim" style="margin-top:.35rem">已啟用：網頁版的修改會自動寫回試算表。這個瀏覽器已記住設定，下次打開自動連接；換瀏覽器或給朋友，用上方的一鍵設定碼即可。</p>' +
           '<button type="button" class="btn-danger-ghost" style="margin-top:.35rem" data-action="sheet-bridge-disable">停用寫入（改回唯讀）</button>';
       } else {
         html += '<p class="small dim" style="margin-top:.35rem">讀取不用設定；要讓網頁版的修改寫回試算表，需一次性部署 Apps Script（約 2 分鐘）：</p>' +
@@ -1549,7 +1629,7 @@
           '<div class="field" style="margin-top:.85rem"><label for="sheet-bridge-input">Apps Script 網頁應用程式網址</label>' +
           '<input class="input" id="sheet-bridge-input" value="' + esc(sheetUi.bridgeUrl) + '" placeholder="貼上部署給的 /exec 網址" autocomplete="off" aria-label="Apps Script 網頁應用程式網址" /></div>' +
           '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-bridge-enable">測試並啟用寫入</button>' +
-          '<p class="small dim" style="margin-top:.6rem">網址和密碼只在這個分頁有效，關閉後要再輸入一次。朋友連同一張試算表時，貼上試算表連結就能讀取；要讓他也能在網頁版寫回，再把這組 /exec 網址和密碼給他，在他那邊的設定貼上啟用。</p>';
+          '<p class="small dim" style="margin-top:.6rem">部署只要做這一次。啟用後設定會記在這個瀏覽器，之後換瀏覽器或給朋友，複製上方的一鍵設定碼貼上就好，不用再部署、不用再填網址和密碼。</p>';
       }
       if (sheetUi.error) html += '<p class="error" role="alert">' + esc(sheetUi.error) + "</p>";
       if (sheetUi.status && !sheetUi.error) html += '<p class="status-ok" role="status">' + esc(sheetUi.status) + "</p>";
@@ -2808,6 +2888,7 @@
         }
         case "sheet-toggle-auto": {
           SHEET_SYNC.auto = !SHEET_SYNC.auto;
+          saveSheetConfig();
           if (!SHEET_SYNC.auto) setSyncStatus("paused", "");
           else { setSyncStatus(SHEET_SYNC.dirty ? "dirty" : SHEET_SYNC.webAppUrl ? "synced" : "readonly", ""); pullSheet({ manual: true }); }
           rerenderSheet("設定", settingsHtml());
@@ -2820,18 +2901,10 @@
           const input = $("#sheet-link-input", topBody()) || $("#sheet-link-input-main");
           const raw = input ? input.value.trim() : "";
           sheetUi.sheetLink = raw;
-          /* 從使用者貼上的連結本身解析試算表位置，頁面不預設任何試算表 */
-          let parsedLink = null;
-          try {
-            const u = new URL(raw);
-            const parts = u.pathname.split("/").filter(Boolean);
-            const dIdx = parts.indexOf("d");
-            const idPart = dIdx >= 0 ? parts[dIdx + 1] : "";
-            if (u.protocol === "https:" && u.hostname === "docs.google.com" && /^[\w-]{20,}$/.test(idPart || "")) {
-              parsedLink = { id: idPart, base: u.origin + "/" + parts.slice(0, dIdx + 2).join("/") };
-            }
-          } catch (e) { /* 不是完整連結 */ }
-          if (!parsedLink) { sheetUi.error = "貼上完整的試算表連結（從瀏覽器網址列複製整段）"; sheetUi.status = ""; refreshSheetUi(); break; }
+          /* 貼一鍵設定碼就同時帶入寫入網址與密碼；貼試算表連結則唯讀連接 */
+          const setup = decodeSetupCode(raw);
+          const parsedLink = parseSheetLink(setup ? setup.sheetLink : raw);
+          if (!parsedLink) { sheetUi.error = "貼上完整的一鍵設定碼，或完整的試算表連結（從瀏覽器網址列複製整段）"; sheetUi.status = ""; refreshSheetUi(); break; }
           if (SHEET_SYNC.dirty || SHEET_SYNC.conflict) {
             sheetUi.error = "目前有尚未同步的修改，先處理完再換試算表"; sheetUi.status = "";
             refreshSheetUi(); break;
@@ -2867,15 +2940,35 @@
               SHEET_SYNC.webAppUrl = ""; SHEET_SYNC.token = "";
               sheetUi.bridgeUrl = ""; sheetUi.bridgePassword = "";
             }
+            /* 設定碼帶了寫入網址與密碼：測試通過就直接啟用寫入 */
+            let setupWriteNote = "";
+            if (setup && setup.webAppUrl && setup.token) {
+              try {
+                const data = await jsonp(setup.webAppUrl + "?callback=__CALLBACK__&token=" + encodeURIComponent(setup.token), 20000);
+                if (!data || !data.ok) throw new Error("token mismatch");
+                if (data.spreadsheetId && data.spreadsheetId !== SHEET_SYNC.spreadsheetId) throw new Error("other sheet");
+                SHEET_SYNC.webAppUrl = setup.webAppUrl;
+                SHEET_SYNC.token = setup.token;
+                SHEET_SYNC.failedHash = null;
+                sheetUi.bridgeUrl = setup.webAppUrl;
+                sheetUi.bridgePassword = setup.token;
+                setupWriteNote = "，寫入也已啟用";
+              } catch (e) {
+                setupWriteNote = "；設定碼裡的寫入測試沒通過，先唯讀連接，請主辦人確認設定碼是最新的";
+              }
+            }
+            if (setup) SHEET_SYNC.auto = setup.auto;
+            saveSheetConfig();
             setSyncStatus(SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
             sheetUi.sheetLink = sheetUrl();
             sheetUi.confirmConnect = false; sheetUi.showEmptyStart = false;
             sheetUi.error = "";
             sheetUi.status = missing === 4
               ? "已連接新試算表，從空白帳本開始：先加入成員，再到設定完成寫入部署"
-              : "已連接試算表，可以在網頁版編輯" + (!SHEET_SYNC.webAppUrl ? "；修改要寫回試算表，再到設定完成一次性部署（Google 限制，只憑連結網頁不能直接寫入）" : "");
+              : "已連接試算表，可以在網頁版編輯" + setupWriteNote + "。這個瀏覽器已記住設定，下次打開自動連接" +
+                (!SHEET_SYNC.webAppUrl && !setupWriteNote ? "；修改要寫回試算表，再到設定完成一次性部署，或改用主辦人的一鍵設定碼" : "");
             render(); if (inSettings) rerenderSheet("設定", settingsHtml());
-            notice("已連接試算表，可以在網頁版編輯");
+            notice("已連接試算表" + (SHEET_SYNC.webAppUrl ? "，寫入已啟用" : ""));
           } catch (e) {
             SHEET_SYNC.spreadsheetId = oldId; SHEET_SYNC.baseUrl = oldBase; SHEET_SYNC.overviewGid = oldGid; SHEET_SYNC.baseHash = oldHash;
             sheetUi.error = "連不上這張試算表：" + (e.message || "請確認連結與共用設定（知道連結的人可檢視）");
@@ -2890,8 +2983,17 @@
           SHEET_SYNC.baseHash = null; SHEET_SYNC.dirty = false; SHEET_SYNC.conflict = false;
           SHEET_SYNC.remoteTabs = null; SHEET_SYNC.webAppUrl = ""; SHEET_SYNC.token = "";
           sheetUi.sheetLink = ""; sheetUi.bridgeUrl = ""; sheetUi.bridgePassword = "";
-          sheetUi.error = ""; sheetUi.status = "已解除連接，這本改為本機帳本（只存在這個分頁）";
+          saveSheetConfig();
+          sheetUi.error = ""; sheetUi.status = "已解除連接並清除這個瀏覽器記住的設定，這本改為本機帳本（只存在這個分頁）";
           render(); rerenderSheet("設定", settingsHtml());
+          break;
+        }
+        case "sheet-copy-setup": {
+          const ok = await copyText(encodeSetupCode());
+          sheetUi.error = ok ? "" : "自動複製失敗，請再試一次";
+          sheetUi.status = ok ? "一鍵設定碼已複製：在其他瀏覽器打開這個頁面，貼上按「一鍵連接」就好" : "";
+          rerenderSheet("設定", settingsHtml());
+          if (ok) notice("一鍵設定碼已複製");
           break;
         }
         case "sheet-copy-code": {
@@ -2934,7 +3036,8 @@
             }
             SHEET_SYNC.webAppUrl = url;
             SHEET_SYNC.failedHash = null;
-            sheetUi.status = "寫入已啟用" + (data.title ? "（試算表「" + data.title + "」）" : "") + "，修改會自動回寫";
+            saveSheetConfig();
+            sheetUi.status = "寫入已啟用" + (data.title ? "（試算表「" + data.title + "」）" : "") + "，修改會自動回寫。這個瀏覽器已記住設定；換瀏覽器或給朋友，複製上方一鍵設定碼即可";
             setSyncStatus(SHEET_SYNC.dirty ? "dirty" : "synced", "");
             rerenderSheet("設定", settingsHtml());
             notice("試算表寫入已啟用");
@@ -2948,6 +3051,7 @@
         }
         case "sheet-bridge-disable": {
           SHEET_SYNC.webAppUrl = ""; SHEET_SYNC.token = "";
+          saveSheetConfig();
           sheetUi.bridgeUrl = ""; sheetUi.bridgePassword = ""; sheetUi.error = ""; sheetUi.status = "已改回唯讀同步";
           setSyncStatus(SHEET_SYNC.dirty ? "dirty" : "readonly", "");
           rerenderSheet("設定", settingsHtml());
@@ -3022,16 +3126,36 @@
         if (sheetUi.confirmConnect) {
           sheetUi.confirmConnect = false;
           const btn = document.querySelector('[data-action="sheet-connect"]:not([data-empty])');
-          if (btn) btn.textContent = "連接試算表";
+          if (btn) btn.textContent = "一鍵連接";
         }
       }
       if (ev.target.id === "sheet-bridge-input") sheetUi.bridgeUrl = ev.target.value;
       if (ev.target.id === "sheet-bridge-password") sheetUi.bridgePassword = ev.target.value;
     });
-    /* 啟動：不預設連接任何試算表；使用者輸入連結連接後，
-       每 8 秒自動讀回試算表最新資料。 */
+    /* 啟動：不預設連接任何試算表。網址帶 #setup=設定碼 時直接套用；
+       否則讀這個瀏覽器記住的設定自動連接，都不用再設定一次。
+       連接後每 8 秒自動讀回試算表最新資料。 */
     (function initSheetSync() {
+      let restored = false;
+      try {
+        const m = location.hash.match(/[#&]setup=([^&]+)/);
+        const setup = m ? decodeSetupCode(decodeURIComponent(m[1])) : null;
+        if (setup && applySheetConfig(setup)) {
+          restored = true;
+          saveSheetConfig();
+          history.replaceState(null, "", location.pathname + location.search);
+        }
+      } catch (e) { /* 網址沒有設定碼就讀瀏覽器記住的設定 */ }
+      if (!restored) restored = loadSheetConfig();
+      if (restored && SHEET_SYNC.spreadsheetId) {
+        ledger().sheetBound = true;
+        SHEET_SYNC.status = "loading";
+        sheetUi.sheetLink = sheetUrl();
+        sheetUi.bridgeUrl = SHEET_SYNC.webAppUrl;
+        sheetUi.bridgePassword = SHEET_SYNC.token;
+      }
       render();
+      if (restored && SHEET_SYNC.spreadsheetId) pullSheet({ initial: true, manual: true });
       setInterval(() => pullSheet(), 8000);
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden) pullSheet();
