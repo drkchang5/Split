@@ -239,19 +239,22 @@
     }
 
     /* ============ Google 試算表同步設定 ============ */
-    /* 使用者自己輸入 Google 試算表連結後才連接（成員/支出/
-       分攤/已給分頁），網頁版每 8 秒自動讀回；寫回試算表
-       需在設定裡貼上 Apps Script 網頁應用程式網址
-       （一次性部署，程式碼已附在設定裡）。不預設任何試算表。
-       連接設定（試算表連結／寫入網址／同步密碼）會記在這個
-       瀏覽器，下次打開自動連接；換瀏覽器或給朋友時，複製
-       設定裡的「一鍵設定碼」貼上即可，不用重新部署。 */
+    /* 這一版專用於一本帳：試算表連結寫在下面
+       BUILTIN_SHEET_CONFIG，任何人點開就自動連接讀取
+       （成員/支出/分攤/已給分頁），每 8 秒自動讀回。
+       寫入用的 Apps Script 網址與同步密碼不寫進檔案
+       （看得到原始碼的人就能直接覆寫試算表），改由主辦人
+       給的專用連結帶入：網址後加 #setup=一鍵設定碼，
+       點開就同時啟用寫入、之後該瀏覽器會記住，朋友不用
+       貼任何東西。換帳本時改這組設定重新發布即可；
+       設定裡的進階區仍可臨時更換連接，但重新整理會回到
+       這本內建帳本。專用連結只給同行朋友、不要公開貼出。 */
     const SHEET_SYNC = {
       spreadsheetId: "",
-      baseUrl: "", /* 由使用者貼上的試算表連結推導，頁面本身不內建任何外部儲存端點 */
+      baseUrl: "", /* 啟動時由 BUILTIN_SHEET_CONFIG 的試算表連結推導 */
       overviewGid: 0,
-      ledgerName: "我的帳本",
-      token: "", /* 使用者在設定裡自訂的同步密碼，只存在這個分頁，不寫死在頁面裡 */
+      ledgerName: "宜蘭親子民宿同樂會",
+      token: "", /* 由專用連結的設定碼或設定進階區帶入，不寫死在頁面裡 */
       webAppUrl: "",
       auto: true,
       status: "idle", /* idle|loading|synced|readonly|dirty|pushing|conflict|error|paused */
@@ -281,6 +284,14 @@
       return null;
     }
     const EXEC_URL_RE = /^https:\/\/script\.google\.com\/macros\/s\/[-\w]+\/exec$/;
+    /* 內建連接設定（這次就一本）：點開自動連好讀取；
+       寫入網址與同步密碼由專用連結的 #setup= 設定碼帶入 */
+    const BUILTIN_SHEET_CONFIG = {
+      sheetLink: "https://docs.google.com/spreadsheets/d/1HvFFc3DSXXt_6vpkgq6RdNahDMkJ2zsbXVdef129YMQ/edit",
+      webAppUrl: "",
+      token: "",
+      auto: true
+    };
     /* 一鍵設定碼：試算表連結＋寫入網址＋同步密碼包成一串，
        換瀏覽器或給朋友時貼一次就同時完成讀取與寫入設定。
        內含同步密碼，只給信任的人。 */
@@ -1118,7 +1129,7 @@
           '<span class="small dim" style="display:inline-flex;align-items:center;gap:.4rem;flex:1;min-width:12rem">' + icon("book", 15) +
           "這本帳本只存在這個分頁，不會同步到 Google 試算表</span>" +
           (target ? '<button type="button" class="btn-ghost" style="min-height:40px;font-size:14px" data-action="sheet-switch-ledger">切換到「' + esc(target.name) + '」（試算表同步）</button>' : "") +
-          '<button type="button" class="btn-ghost" style="min-height:40px;font-size:14px" data-action="open-settings">輸入試算表連結</button>' +
+          '<button type="button" class="btn-ghost" style="min-height:40px;font-size:14px" data-action="open-settings">開啟設定</button>' +
           "</div>";
       }
       const s = SHEET_SYNC;
@@ -1142,7 +1153,6 @@
         icon("sheet", 15) + esc(text) + "</span>" +
         '<button type="button" class="btn-ghost" style="min-height:40px;padding:0 .7rem;font-size:14px" data-action="sheet-sync-now" aria-label="立即同步 Google 試算表">' + icon("refresh", 14) + "立即同步</button>" +
         '<a class="btn-ghost" style="min-height:40px;padding:0 .7rem;font-size:14px;text-decoration:none;color:inherit" href="' + esc(sheetUrl()) + '" target="_blank" rel="noopener" aria-label="開啟 Google 試算表（總覽分頁）">' + icon("sheet", 14) + "開啟試算表</a>" +
-        '<button type="button" class="btn-ghost" style="min-height:40px;padding:0 .7rem;font-size:14px" data-action="open-settings" aria-label="輸入試算表連結">' + icon("settings", 14) + "輸入試算表連結</button>" +
         "</div>";
     }
     function syncConflictHtml() {
@@ -1237,7 +1247,7 @@
         if (serverError) {
           SHEET_SYNC.failedHash = pushedHash;
           const msg = /token mismatch/i.test(serverError)
-            ? "寫入失敗：同步密碼跟 Apps Script 程式碼裡的不一致，請到設定停用寫入，用正確密碼重新啟用"
+            ? "寫入失敗：同步密碼跟 Apps Script 程式碼裡的不一致，請確認兩邊密碼相同"
             : "寫入試算表失敗：" + serverError.replace(/^Error:\s*/, "");
           setSyncStatus("error", msg);
           notice(msg);
@@ -1581,7 +1591,16 @@
       const s = SHEET_SYNC;
       let html = '<h3 style="display:flex;align-items:center;gap:.6rem;font-size:18px;font-weight:800">' + iconTile("sheet") + "Google 試算表資料庫</h3>";
       html += '<div style="margin-top:.75rem;border-radius:var(--radius);background:var(--bg);padding:1rem">';
-      html += '<p class="small dim">貼上「一鍵設定碼」或你的 Google 試算表連結，就能在網頁版編輯這本帳；成員、支出、分攤、已給存在試算表裡，網頁版每 8 秒自動讀回。設定會記在這個瀏覽器，下次打開自動連接。附件、頭像和其他帳本只存在這個分頁。</p>';
+      html += '<p class="small dim">這本帳已寫進網頁，點開就自動連接讀取，不用貼連結。成員、支出、分攤、已給存在 Google 試算表裡，網頁版每 8 秒自動讀回。用主辦人給的專用連結開啟，還會同時啟用寫入，修改自動寫回試算表。附件、頭像和其他帳本只存在這個分頁。</p>';
+      html += '<p class="small" style="margin-top:.6rem;font-weight:600;color:' + (s.conflict || s.status === "error" ? "var(--warn)" : s.webAppUrl && !s.dirty ? "var(--accent)" : "inherit") + '">' +
+        (s.conflict ? "試算表和網頁版都有修改，請回主畫面選擇保留哪一版"
+          : s.status === "error" ? esc(s.error || "連不上試算表")
+          : s.dirty ? (s.webAppUrl ? "有修改尚未同步，將自動寫入試算表" : "有修改尚未回寫試算表（尚未設定寫入）")
+          : s.webAppUrl ? "已啟用雙向同步" + (s.lastSyncAt ? " · 最後同步 " + syncTimeText() : "")
+          : !sheetLedger() ? "尚未連接試算表，輸入連結後就能在網頁版編輯"
+          : "唯讀同步中" + (s.lastSyncAt ? " · 最後讀取 " + syncTimeText() : "") + "，網頁上的修改還不會回寫") + "</p>";
+      html += '<details style="margin-top:1rem"><summary style="cursor:pointer;font-weight:700;min-height:44px;display:flex;align-items:center">進階：更換連接設定（平常不用）</summary>' +
+        '<p class="small dim" style="margin-top:.35rem">只在換試算表或重新部署 Apps Script 時才需要。在這裡改的設定只在這次開啟有效，重新整理會回到內建的這本帳；要長期換掉，請更新網頁檔案裡的內建設定。</p>';
       html += '<div class="field" style="margin-top:.85rem"><label for="sheet-link-input">一鍵設定碼或試算表連結</label>' +
         '<input class="input" id="sheet-link-input" value="' + esc(sheetUi.sheetLink) + '" placeholder="貼上設定碼，或 Google 試算表連結" autocomplete="off" aria-label="一鍵設定碼或你的 Google 試算表連結" /></div>' +
         '<p class="small dim" style="margin-top:.4rem">用設定碼連接會同時啟用寫入，不用部署、不用填密碼。只有試算表連結也可以連接（唯讀），共用設定先開啟「知道連結的人可檢視」。</p>' +
@@ -1591,13 +1610,6 @@
         html += '<button type="button" class="btn-ghost" style="width:100%;min-height:48px;margin-top:.5rem;background:var(--surface)" data-action="sheet-connect" data-empty="1">這是新試算表，從空白帳本開始</button>' +
           '<p class="small dim" style="margin-top:.4rem">空白開始後，先加入成員、記支出，再完成下方寫入部署，按「立即同步」就會在試算表建立成員／支出／分攤／已給分頁。</p>';
       }
-      html += '<p class="small" style="margin-top:.6rem;font-weight:600;color:' + (s.conflict || s.status === "error" ? "var(--warn)" : s.webAppUrl && !s.dirty ? "var(--accent)" : "inherit") + '">' +
-        (s.conflict ? "試算表和網頁版都有修改，請回主畫面選擇保留哪一版"
-          : s.status === "error" ? esc(s.error || "連不上試算表")
-          : s.dirty ? (s.webAppUrl ? "有修改尚未同步，將自動寫入試算表" : "有修改尚未回寫試算表（尚未設定寫入）")
-          : s.webAppUrl ? "已啟用雙向同步" + (s.lastSyncAt ? " · 最後同步 " + syncTimeText() : "")
-          : !sheetLedger() ? "尚未連接試算表，輸入連結後就能在網頁版編輯"
-          : "唯讀同步中" + (s.lastSyncAt ? " · 最後讀取 " + syncTimeText() : "") + "，網頁上的修改還不會回寫") + "</p>";
       if (sheetLedger()) {
         html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-top:.85rem">' +
           '<a class="btn-soft" style="min-height:48px;text-decoration:none" href="' + esc(sheetUrl()) + '" target="_blank" rel="noopener">' + icon("sheet", 16) + "開啟試算表</a>" +
@@ -1631,6 +1643,7 @@
           '<button type="button" class="btn-accent" style="margin-top:.75rem;min-height:48px;font-size:16px" data-action="sheet-bridge-enable">測試並啟用寫入</button>' +
           '<p class="small dim" style="margin-top:.6rem">部署只要做這一次。啟用後設定會記在這個瀏覽器，之後換瀏覽器或給朋友，複製上方的一鍵設定碼貼上就好，不用再部署、不用再填網址和密碼。</p>';
       }
+      html += "</details>";
       if (sheetUi.error) html += '<p class="error" role="alert">' + esc(sheetUi.error) + "</p>";
       if (sheetUi.status && !sheetUi.error) html += '<p class="status-ok" role="status">' + esc(sheetUi.status) + "</p>";
       html += "</div>";
@@ -3132,9 +3145,9 @@
       if (ev.target.id === "sheet-bridge-input") sheetUi.bridgeUrl = ev.target.value;
       if (ev.target.id === "sheet-bridge-password") sheetUi.bridgePassword = ev.target.value;
     });
-    /* 啟動：不預設連接任何試算表。網址帶 #setup=設定碼 時直接套用；
-       否則讀這個瀏覽器記住的設定自動連接，都不用再設定一次。
-       連接後每 8 秒自動讀回試算表最新資料。 */
+    /* 啟動：直接套用內建設定自動連接這本帳讀取；
+       網址帶 #setup=設定碼（專用連結）時以設定碼為準，
+       同時啟用寫入並記在這個瀏覽器。連接後每 8 秒自動讀回。 */
     (function initSheetSync() {
       let restored = false;
       try {
@@ -3146,7 +3159,26 @@
           history.replaceState(null, "", location.pathname + location.search);
         }
       } catch (e) { /* 網址沒有設定碼就讀瀏覽器記住的設定 */ }
-      if (!restored) restored = loadSheetConfig();
+      if (!restored) {
+        /* 內建設定優先，蓋掉這個瀏覽器之前記住的舊設定
+           （例如只連到唯讀、還沒啟用寫入的那次），
+           只保留使用者關掉自動同步的偏好。 */
+        let autoPref = true, savedWrite = { webAppUrl: "", token: "" };
+        try {
+          const saved = JSON.parse(localStorage.getItem(SHEET_CONFIG_KEY) || "null");
+          const savedId = saved ? (parseSheetLink(saved.s) || {}).id : "";
+          if (savedId && savedId === (parseSheetLink(BUILTIN_SHEET_CONFIG.sheetLink) || {}).id) {
+            autoPref = saved.a !== 0;
+            /* 同一本帳之前用專用連結啟用過寫入就沿用，不用再開一次專用連結 */
+            savedWrite = {
+              webAppUrl: EXEC_URL_RE.test(saved.w || "") ? saved.w : "",
+              token: typeof saved.t === "string" ? saved.t : ""
+            };
+          }
+        } catch (e) { /* 讀不到舊設定就用預設開 */ }
+        restored = applySheetConfig({ ...BUILTIN_SHEET_CONFIG, ...savedWrite, auto: autoPref });
+        if (restored) saveSheetConfig();
+      }
       if (restored && SHEET_SYNC.spreadsheetId) {
         ledger().sheetBound = true;
         SHEET_SYNC.status = "loading";
