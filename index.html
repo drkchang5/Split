@@ -259,6 +259,7 @@
       pulling: false,
       pushing: false,
       remoteTabs: null,
+      failedHash: null, /* 上次寫入失敗的內容 hash，避免自動重試一直撞牆 */
       error: "",
       appliedOnce: false
     };
@@ -1049,7 +1050,7 @@
       else if (s.status === "pushing") text = "正在寫入 Google 試算表…";
       else if (s.status === "conflict") { text = "試算表和網頁版都有修改，請選擇保留哪一版"; tone = "var(--warn)"; }
       else if (s.status === "error") {
-        text = "連不上 Google 試算表，顯示上次讀到的資料";
+        text = s.error || "連不上 Google 試算表，顯示上次讀到的資料";
         tone = "var(--warn)";
       }
       else if (s.dirty) {
@@ -1089,7 +1090,10 @@
         const hash = tabsHash(tabs);
         SHEET_SYNC.lastSyncAt = Date.now();
         if (hash === SHEET_SYNC.baseHash) {
-          setSyncStatus(SHEET_SYNC.dirty ? "dirty" : SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
+          /* 寫入失敗的錯誤訊息不要被例行讀取洗掉 */
+          if (!(SHEET_SYNC.status === "error" && SHEET_SYNC.dirty && SHEET_SYNC.failedHash)) {
+            setSyncStatus(SHEET_SYNC.dirty ? "dirty" : SHEET_SYNC.webAppUrl ? "synced" : "readonly", "");
+          }
           return;
         }
         if (SHEET_SYNC.dirty && SHEET_SYNC.baseHash && !opts.forceApply) {
@@ -1110,7 +1114,7 @@
         render();
         if (wasApplied && !opts.initial) notice("試算表有更新，已同步到網頁版");
       } catch (e) {
-        setSyncStatus("error", e.message || "同步失敗");
+        setSyncStatus("error", "連不上 Google 試算表，顯示上次讀到的資料" + (e.message ? "（" + e.message + "）" : ""));
         if (opts.manual) notice("連不上 Google 試算表，請檢查網路後再試");
       } finally {
         SHEET_SYNC.pulling = false;
@@ -1118,46 +1122,80 @@
       }
     }
     let pushTimer = null;
-    function schedulePush() {
+    function schedulePush(force) {
       clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => pushSheet(), 1200);
+      pushTimer = setTimeout(() => pushSheet({ force: !!force }), 1200);
     }
-    async function pushSheet() {
+    async function pushSheet(opts) {
+      opts = opts || {};
       const l = sheetLedger();
-      if (!l || !SHEET_SYNC.webAppUrl || SHEET_SYNC.pushing || SHEET_SYNC.conflict || !SHEET_SYNC.auto) return;
+      if (!l || !SHEET_SYNC.webAppUrl || SHEET_SYNC.pushing || SHEET_SYNC.conflict) return;
+      if (!SHEET_SYNC.auto && !opts.force) return;
       const canonical = canonicalTabs(l);
       const pushedHash = tabsHash(canonical.core);
-      if (pushedHash === SHEET_SYNC.baseHash) { SHEET_SYNC.dirty = false; setSyncStatus("synced", ""); return; }
+      if (pushedHash === SHEET_SYNC.baseHash) {
+        SHEET_SYNC.dirty = false; SHEET_SYNC.failedHash = null;
+        setSyncStatus("synced", ""); return;
+      }
+      /* 同一份內容剛寫入失敗過就不要自動重試，按「立即同步」才再試 */
+      if (!opts.force && SHEET_SYNC.failedHash === pushedHash) return;
       SHEET_SYNC.pushing = true;
       setSyncStatus("pushing", "");
       try {
-        await fetch(SHEET_SYNC.webAppUrl, {
-          method: "POST", mode: "no-cors",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ token: SHEET_SYNC.token, tabs: canonical.push })
-        });
-        /* no-cors 讀不到回應，寫完讀回試算表確認 */
-        await new Promise((r) => setTimeout(r, 1500));
-        const tabs = await fetchSheetTabs();
-        const hash = tabsHash(tabs);
+        /* Apps Script 回應帶 Access-Control-Allow-Origin: *，
+           用 text/plain 簡單請求就能直接讀到 doPost 的結果，
+           不用再靠讀回試算表猜有沒有寫成功。 */
+        let serverOk = false, serverError = "";
+        try {
+          const res = await fetch(SHEET_SYNC.webAppUrl, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify({ token: SHEET_SYNC.token, tabs: canonical.push })
+          });
+          const data = JSON.parse(await res.text());
+          if (data && data.ok) serverOk = true;
+          else if (data && data.error) serverError = String(data.error);
+        } catch (e) { /* 讀不到回應（舊部署/網路）時退回讀回確認 */ }
+        if (serverError) {
+          SHEET_SYNC.failedHash = pushedHash;
+          const msg = /token mismatch/i.test(serverError)
+            ? "寫入失敗：同步密碼跟 Apps Script 程式碼裡的不一致，請到設定停用寫入，用正確密碼重新啟用"
+            : "寫入試算表失敗：" + serverError.replace(/^Error:\s*/, "");
+          setSyncStatus("error", msg);
+          notice(msg);
+          return;
+        }
+        /* 讀回確認：gviz 可能有快取延遲，讀到舊內容時等一下再讀，
+           不要馬上判定寫入失敗。伺服器已回 ok 時以伺服器為準。 */
+        let tabs = null, hash = null, readError = null;
+        for (const delay of [1200, 2500, 4000]) {
+          await new Promise((r) => setTimeout(r, delay));
+          try { tabs = await fetchSheetTabs(); hash = tabsHash(tabs); readError = null; }
+          catch (e) { readError = e; }
+          if (hash === pushedHash) break;
+          if (hash !== null && hash !== SHEET_SYNC.baseHash && !serverOk) break;
+        }
         SHEET_SYNC.lastSyncAt = Date.now();
-        if (hash === pushedHash) {
-          SHEET_SYNC.baseHash = hash;
-          SHEET_SYNC.dirty = tabsHash(canonicalTabs(l).core) !== hash;
+        if (serverOk || hash === pushedHash) {
+          SHEET_SYNC.baseHash = pushedHash;
+          SHEET_SYNC.failedHash = null;
+          SHEET_SYNC.dirty = tabsHash(canonicalTabs(l).core) !== pushedHash;
           setSyncStatus(SHEET_SYNC.dirty ? "dirty" : "synced", "");
           if (SHEET_SYNC.dirty) schedulePush();
           else notice("已同步到 Google 試算表");
-        } else if (hash !== SHEET_SYNC.baseHash) {
+        } else if (tabs && hash !== SHEET_SYNC.baseHash) {
           SHEET_SYNC.remoteTabs = tabs;
           SHEET_SYNC.conflict = true;
           setSyncStatus("conflict", "");
           render();
         } else {
-          setSyncStatus("error", "寫入後讀回的內容不一致，請確認 Apps Script 部署設定");
-          notice("寫入試算表失敗，請到同步設定檢查");
+          SHEET_SYNC.failedHash = pushedHash;
+          const msg = readError
+            ? "寫入後讀不回試算表確認（" + (readError.message || "連線失敗") + "），請按立即同步再試"
+            : "寫入試算表失敗：試算表內容沒有更新，請確認 Apps Script 部署的存取權是「任何人」、執行身分是「我」，且程式碼是設定裡複製的版本";
+          setSyncStatus("error", msg);
+          notice(msg);
         }
-      } catch (e) {
-        setSyncStatus("error", e.message || "寫入失敗");
       } finally {
         SHEET_SYNC.pushing = false;
         updateSyncBar();
@@ -1188,7 +1226,7 @@
         "var TABS = { '成員': 5, '支出': 10, '分攤': 7, '已給': 5, '總覽': 3, '分攤總覽': 60 };",
         "",
         "function doGet(e) {",
-        "  var out = { ok: e.parameter.token === TOKEN };",
+        "  var out = { ok: e.parameter.token === TOKEN, spreadsheetId: SPREADSHEET_ID };",
         "  try { out.title = SpreadsheetApp.openById(SPREADSHEET_ID).getName(); }",
         "  catch (err) { out.ok = false; out.error = String(err); }",
         "  var text = JSON.stringify(out);",
@@ -1211,7 +1249,7 @@
         "      writeTab(ss, name, payload.tabs[name], TABS[name]);",
         "    }",
         "    SpreadsheetApp.flush();",
-        "    return ContentService.createTextOutput(JSON.stringify({ ok: true }))",
+        "    return ContentService.createTextOutput(JSON.stringify({ ok: true, spreadsheetId: SPREADSHEET_ID }))",
         "      .setMimeType(ContentService.MimeType.JSON);",
         "  } catch (err) {",
         "    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))",
@@ -1226,10 +1264,13 @@
         "  var sheet = ss.getSheetByName(name) || ss.insertSheet(name);",
         "  var width = Math.min(maxWidth, Math.max.apply(null, rows.map(function (r) { return r.length; }).concat([1])));",
         "  var clearRows = Math.max(sheet.getLastRow(), rows.length);",
+        "  // 總覽/分攤總覽是自動產生的，清掉舊欄位；其他分頁只清寫入範圍",
+        "  var clearWidth = (name === '總覽' || name === '分攤總覽')",
+        "    ? Math.max(width, sheet.getLastColumn()) : width;",
         "  if (clearRows > 0) {",
-        "    var range = sheet.getRange(1, 1, clearRows, width);",
-        "    try { range.breakApart(); } catch (err) {}",
-        "    range.clearContent();",
+        "    // 合併儲存格可能超出寫入範圍，先在較寬範圍解除合併，避免寫入被擋",
+        "    try { sheet.getRange(1, 1, clearRows, Math.max(clearWidth, sheet.getLastColumn())).breakApart(); } catch (err) {}",
+        "    sheet.getRange(1, 1, clearRows, clearWidth).clearContent();",
         "  }",
         "  if (!rows.length) return;",
         "  var values = rows.map(function (row) {",
@@ -1474,7 +1515,7 @@
       }
       html += '<p class="small" style="margin-top:.6rem;font-weight:600;color:' + (s.conflict || s.status === "error" ? "var(--warn)" : s.webAppUrl && !s.dirty ? "var(--accent)" : "inherit") + '">' +
         (s.conflict ? "試算表和網頁版都有修改，請回主畫面選擇保留哪一版"
-          : s.status === "error" ? "連不上試算表" + (s.error ? "：" + esc(s.error) : "")
+          : s.status === "error" ? esc(s.error || "連不上試算表")
           : s.dirty ? (s.webAppUrl ? "有修改尚未同步，將自動寫入試算表" : "有修改尚未回寫試算表（尚未設定寫入）")
           : s.webAppUrl ? "已啟用雙向同步" + (s.lastSyncAt ? " · 最後同步 " + syncTimeText() : "")
           : !sheetLedger() ? "尚未連接試算表，輸入連結後就能在網頁版編輯"
@@ -2756,7 +2797,7 @@
           break;
         }
         case "sheet-sync-now": {
-          if (SHEET_SYNC.dirty && SHEET_SYNC.webAppUrl && !SHEET_SYNC.conflict) await pushSheet();
+          if (SHEET_SYNC.dirty && SHEET_SYNC.webAppUrl && !SHEET_SYNC.conflict) await pushSheet({ force: true });
           else await pullSheet({ manual: true });
           if (sheetStack.length && $(".sheet-head h2", sheetStack[sheetStack.length - 1].backdrop).textContent === "設定") {
             sheetUi.error = SHEET_SYNC.status === "error" ? SHEET_SYNC.error : "";
@@ -2886,7 +2927,13 @@
           try {
             const data = await jsonp(url + "?callback=__CALLBACK__&token=" + encodeURIComponent(SHEET_SYNC.token), 20000);
             if (!data || !data.ok) throw new Error("token mismatch");
+            if (data.spreadsheetId && SHEET_SYNC.spreadsheetId && data.spreadsheetId !== SHEET_SYNC.spreadsheetId) {
+              SHEET_SYNC.token = "";
+              sheetUi.error = "這組寫入網址連到的是另一張試算表" + (data.title ? "「" + data.title + "」" : "") + "，不是目前連接的這張；請在目前這張試算表裡重新部署 Apps Script";
+              sheetUi.status = ""; rerenderSheet("設定", settingsHtml()); break;
+            }
             SHEET_SYNC.webAppUrl = url;
+            SHEET_SYNC.failedHash = null;
             sheetUi.status = "寫入已啟用" + (data.title ? "（試算表「" + data.title + "」）" : "") + "，修改會自動回寫";
             setSyncStatus(SHEET_SYNC.dirty ? "dirty" : "synced", "");
             rerenderSheet("設定", settingsHtml());
@@ -2922,8 +2969,9 @@
           if (!SHEET_SYNC.webAppUrl) { openSettings(); notice("先設定寫入，才能把網頁版寫回試算表"); break; }
           if (SHEET_SYNC.remoteTabs) SHEET_SYNC.baseHash = tabsHash(SHEET_SYNC.remoteTabs);
           SHEET_SYNC.conflict = false; SHEET_SYNC.remoteTabs = null; SHEET_SYNC.dirty = true;
+          SHEET_SYNC.failedHash = null;
           setSyncStatus("dirty", "");
-          render(); schedulePush();
+          render(); schedulePush(true);
           break;
         }
         /* report */
